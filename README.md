@@ -524,6 +524,7 @@ after running host JVM unit tests (`SysfsTorchBridgeTest`).
 - **Partition must match stock:** The installer refuses to overwrite a
   `vendor_dlkm` whose hash is neither stock `6ff5...` nor patched `252a...`;
   other firmware/build variants must be re-patched.
-- **Git:** `.gitignore` ignores `*.img`, `/scratch`, `/extracted`, and
-  `lsposed/build/`, so raw partition images and build intermediates are not
-  committed.
+- **Git:** `.gitignore` ignores `*.img`, `/scratch`, `/extracted`,
+  `lsposed/build/`, `patch/dist/`, and `lsposed/dist/`, so raw partition
+  images, build intermediates, and packaged release artifacts are not tracked
+  in Git (published via GitHub Releases).
