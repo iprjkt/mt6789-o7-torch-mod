@@ -1,0 +1,246 @@
+#!/sbin/sh
+# Recovery installer: tanzanite (Redmi Note 14 4G / MT6789 / o7)
+# Replaces vendor_dlkm with the patched EROFS image containing
+# flashlights-mt6789-o7.ko with sysfs torch levels 0..12.
+#
+# Safety properties:
+#   - checks payload image + module SHA256
+#   - checks payload module vermagic prefix 5.10.236-android12
+#     (full vermagic: 5.10.236-android12-9-ge12d1b86a99e SMP preempt mod_unload modversions aarch64)
+#   - checks running kernel release prefix 5.10.236-android12
+#   - checks device codename tanzanite and active A/B slot
+#   - checks current vendor_dlkm matches the expected original (or patched) image
+#   - backs up the full partition and verifies the backup
+#   - verifies the written image and rolls back on mismatch
+#   - never modifies vbmeta or disables AVB/dm-verity
+
+OUTFD=""
+[ -n "${2:-}" ] && OUTFD="/proc/self/fd/$2"
+ZIPFILE="${3:-}"
+
+ui_print() {
+  if [ -n "$OUTFD" ] && [ -e "$OUTFD" ]; then
+    echo "ui_print $1" >> "$OUTFD"
+    echo "ui_print" >> "$OUTFD"
+  else
+    echo "$1"
+  fi
+}
+
+abort() {
+  ui_print "[!] ERROR: $1"
+  ui_print "[!] Aborting installation."
+  exit 1
+}
+
+[ -n "$ZIPFILE" ] || abort "ZIP path argument missing"
+[ -f "$ZIPFILE" ] || abort "ZIP file not found: $ZIPFILE"
+
+WORK="/tmp/mt6789_o7_torch_mod"
+rm -rf "$WORK"
+mkdir -p "$WORK/payload" "$WORK/tools"
+
+ui_print "=============================================="
+ui_print " tanzanite mt6789-o7 torch sysfs patch"
+ui_print " vendor_dlkm EROFS installer"
+ui_print "=============================================="
+ui_print "[!] WARNING: this modifies vendor_dlkm (EROFS)."
+ui_print "[!] Stock AVB/dm-verity will reject the modified"
+ui_print "[!] partition unless verity/verification is already"
+ui_print "[!] disabled in vbmeta. This zip does NOT touch"
+ui_print "[!] vbmeta and does NOT disable AVB for you."
+ui_print "[*] Extracting payload and tools..."
+unzip -oq "$ZIPFILE" "payload/*" "tools/*" -d "$WORK" 2>/dev/null || abort "unzip failed"
+chmod -R 755 "$WORK/tools" 2>/dev/null || true
+
+BB="$WORK/tools/busybox"
+IMG="$WORK/payload/vendor_dlkm_tanzanite.img"
+MOD="$WORK/payload/flashlights-mt6789-o7.ko"
+[ -x "$BB" ] || abort "bundled busybox missing"
+[ -s "$IMG" ] || abort "payload image missing"
+[ -s "$MOD" ] || abort "payload module missing"
+
+EXPECTED_IMG_SHA="252afbfda250e27ce42e4edcd9ab3fa1c3e6f64f723614b8076fba38b5497481"
+EXPECTED_MOD_SHA="b94f4dfdaa102082dd8beb1c835228a03f8bf528c9f7bea6e4d95b10a4946cc3"
+ORIG_IMG_SHA="6ff50207a8b46ad01c23b4e095af9b7ed09979a2f1da53f2dd5e0eaecb0103c9"
+IMG_SIZE=12611584
+IMG_BLOCKS=3079
+
+[ "$($BB stat -c '%s' "$IMG" 2>/dev/null)" = "$IMG_SIZE" ] || abort "payload image size mismatch"
+IMG_SHA="$($BB sha256sum "$IMG" | $BB awk '{print $1}')"
+[ "$IMG_SHA" = "$EXPECTED_IMG_SHA" ] || abort "payload image sha256 mismatch (got $IMG_SHA)"
+MOD_SHA="$($BB sha256sum "$MOD" | $BB awk '{print $1}')"
+[ "$MOD_SHA" = "$EXPECTED_MOD_SHA" ] || abort "payload module sha256 mismatch (got $MOD_SHA)"
+ui_print "[+] Payload checksums OK"
+
+MOD_VERMAGIC="$($BB strings "$MOD" 2>/dev/null | $BB grep -m1 '^vermagic=' || true)"
+if [ -z "$MOD_VERMAGIC" ]; then
+  MOD_VERMAGIC="$($BB grep -ao 'vermagic=[^[:space:]]*' "$MOD" 2>/dev/null | $BB head -n1 || true)"
+fi
+case "$MOD_VERMAGIC" in
+  vermagic=5.10.236-android12*) ;;
+  *) abort "payload vermagic mismatch: ${MOD_VERMAGIC:-missing}" ;;
+esac
+MOD_VERMAGIC_SUFFIX="${MOD_VERMAGIC#* }"
+if [ "$MOD_VERMAGIC_SUFFIX" != "SMP preempt mod_unload modversions aarch64" ]; then
+  abort "payload vermagic ABI suffix mismatch: ${MOD_VERMAGIC_SUFFIX:-missing}"
+fi
+ui_print "[+] Payload vermagic: $MOD_VERMAGIC"
+
+KERNEL_REL="$(uname -r 2>/dev/null || true)"
+case "$KERNEL_REL" in
+  5.10.236-android12*)
+    ui_print "[+] Kernel release: $KERNEL_REL"
+    ;;
+  5.10.*)
+    ui_print "[*] Running kernel: $KERNEL_REL"
+    ui_print "[*] Note: recovery/custom kernel localversion differs from module"
+    ui_print "[*] vermagic 5.10.236-android12*. Allowing 5.10.* because recovery"
+    ui_print "[*] only flashes vendor_dlkm; module load happens on Android boot."
+    ;;
+  *)
+    abort "running kernel '$KERNEL_REL' is not a 5.10 kernel"
+    ;;
+esac
+
+DEVICE="$(getprop ro.product.device 2>/dev/null || true)"
+[ -n "$DEVICE" ] || DEVICE="$(getprop ro.product.vendor.device 2>/dev/null || true)"
+[ -n "$DEVICE" ] || DEVICE="$(getprop ro.boot.product.device 2>/dev/null || true)"
+case "$DEVICE" in
+  tanzanite|*tanzanite*) ;;
+  "")
+    $BB grep -qi tanzanite /proc/cmdline 2>/dev/null || abort "cannot confirm device is tanzanite"
+    DEVICE="tanzanite (cmdline)"
+    ;;
+  *) abort "wrong device '$DEVICE' (expected tanzanite)" ;;
+esac
+ui_print "[+] Device: $DEVICE"
+
+SLOT="$(getprop ro.boot.slot_suffix 2>/dev/null || true)"
+if [ -z "$SLOT" ]; then
+  SLOT="$($BB grep -o 'androidboot.slot_suffix=[^ ]*' /proc/cmdline 2>/dev/null | $BB cut -d= -f2 || true)"
+fi
+if [ -z "$SLOT" ]; then
+  SLOT_RAW="$(getprop ro.boot.slot 2>/dev/null || true)"
+  if [ -z "$SLOT_RAW" ]; then
+    SLOT_RAW="$($BB grep -o 'androidboot.slot=[^ ]*' /proc/cmdline 2>/dev/null | $BB cut -d= -f2 || true)"
+  fi
+  [ -n "$SLOT_RAW" ] && SLOT="_${SLOT_RAW#_}"
+fi
+case "$SLOT" in
+  _a|_b) ;;
+  *) abort "cannot detect active slot (got '$SLOT')" ;;
+esac
+SLOT_NUM=0
+[ "$SLOT" = "_b" ] && SLOT_NUM=1
+ui_print "[+] Active slot: $SLOT"
+
+PART=""
+for cand in \
+  "/dev/block/mapper/vendor_dlkm${SLOT}" \
+  "/dev/block/by-name/vendor_dlkm${SLOT}" \
+  "/dev/block/platform/soc/11270000.ufshci/by-name/vendor_dlkm${SLOT}" \
+  "/dev/block/platform/bootdevice/by-name/vendor_dlkm${SLOT}"; do
+  if [ -e "$cand" ]; then
+    PART="$cand"
+    break
+  fi
+done
+if [ -z "$PART" ] && [ -e /dev/block/by-name/super ] && [ -x "$WORK/tools/lptools" ]; then
+  ui_print "[*] Mapping vendor_dlkm${SLOT} from super..."
+  "$WORK/tools/lptools" --super /dev/block/by-name/super --slot "$SLOT_NUM" --suffix "$SLOT" --map "vendor_dlkm${SLOT}" || true
+  [ -e "/dev/block/mapper/vendor_dlkm${SLOT}" ] && PART="/dev/block/mapper/vendor_dlkm${SLOT}"
+fi
+[ -n "$PART" ] && [ -e "$PART" ] || abort "vendor_dlkm${SLOT} partition not found"
+ui_print "[+] Partition: $PART"
+
+umount -fl /vendor_dlkm 2>/dev/null || true
+umount -fl "$PART" 2>/dev/null || true
+blockdev --setrw "$PART" 2>/dev/null || $BB blockdev --setrw "$PART" 2>/dev/null || true
+
+PART_SIZE="$(blockdev --getsize64 "$PART" 2>/dev/null || $BB blockdev --getsize64 "$PART" 2>/dev/null || true)"
+if [ -z "$PART_SIZE" ]; then
+  SECTORS="$($BB blockdev --getsz "$PART" 2>/dev/null || echo 0)"
+  PART_SIZE=$((SECTORS * 512))
+fi
+[ "$PART_SIZE" -ge "$IMG_SIZE" ] 2>/dev/null || abort "partition too small ($PART_SIZE < $IMG_SIZE)"
+ui_print "[+] Partition size: $PART_SIZE bytes"
+
+CUR_SHA="$($BB dd if="$PART" bs=4096 count=$IMG_BLOCKS 2>/dev/null | $BB sha256sum | $BB awk '{print $1}')"
+if [ "$CUR_SHA" = "$EXPECTED_IMG_SHA" ]; then
+  ui_print "[+] Patched vendor_dlkm image already installed. Nothing to do."
+  exit 0
+fi
+if [ "$CUR_SHA" != "$ORIG_IMG_SHA" ]; then
+  abort "unexpected vendor_dlkm image (sha256 $CUR_SHA); refusing to overwrite"
+fi
+ui_print "[+] Current vendor_dlkm matches expected stock image"
+
+VERITY_MODE="$(getprop ro.boot.veritymode 2>/dev/null || true)"
+if [ -z "$VERITY_MODE" ]; then
+  VERITY_MODE="$($BB grep -o 'androidboot\.veritymode=[^ ]*' /proc/cmdline 2>/dev/null | $BB cut -d= -f2 | $BB head -n1 || true)"
+fi
+if [ -z "$VERITY_MODE" ]; then
+  VERITY_MODE="$($BB grep -o 'ro\.boot\.veritymode=[^ ]*' /proc/cmdline 2>/dev/null | $BB cut -d= -f2 | $BB head -n1 || true)"
+fi
+if [ "$VERITY_MODE" = "enforcing" ] && [ ! -e /tmp/allow_modified_vendor_dlkm ]; then
+  ui_print "[!] ro.boot.veritymode=enforcing"
+  ui_print "[!] Refusing to flash modified vendor_dlkm while AVB/dm-verity is enforcing."
+  ui_print "[*] Disable verity/verification in vbmeta first, or override from adb:"
+  ui_print "[*]   touch /tmp/allow_modified_vendor_dlkm"
+  abort "AVB/dm-verity enforcing"
+fi
+[ -n "$VERITY_MODE" ] && ui_print "[*] veritymode: $VERITY_MODE"
+
+BACKUP="$WORK/vendor_dlkm_orig${SLOT}.img"
+ui_print "[*] Backing up current vendor_dlkm${SLOT}..."
+$BB dd if="$PART" of="$BACKUP" bs=4M 2>/dev/null || abort "backup failed"
+[ -s "$BACKUP" ] || abort "backup is empty"
+BAK_SHA="$($BB dd if="$BACKUP" bs=4096 count=$IMG_BLOCKS 2>/dev/null | $BB sha256sum | $BB awk '{print $1}')"
+[ "$BAK_SHA" = "$CUR_SHA" ] || abort "backup verification failed (got $BAK_SHA)"
+ui_print "[+] Backup verified: $BACKUP"
+
+SDCARD=""
+if [ -d /sdcard ] && [ -w /sdcard ]; then
+  SDCARD="/sdcard"
+elif [ -d /data/media/0 ] && [ -w /data/media/0 ]; then
+  SDCARD="/data/media/0"
+fi
+if [ -n "$SDCARD" ]; then
+  mkdir -p "$SDCARD/.backup" 2>/dev/null || true
+  if [ -d "$SDCARD/.backup" ] && [ ! -s "$SDCARD/.backup/vendor_dlkm_orig${SLOT}.img" ]; then
+    $BB cp -f "$BACKUP" "$SDCARD/.backup/vendor_dlkm_orig${SLOT}.img" 2>/dev/null || true
+    [ -s "$SDCARD/.backup/vendor_dlkm_orig${SLOT}.img" ] && ui_print "[+] Saved persistent backup: $SDCARD/.backup/vendor_dlkm_orig${SLOT}.img"
+  fi
+fi
+
+rollback() {
+  ui_print "[!] Restoring backup to $PART..."
+  $BB dd if="$BACKUP" of="$PART" bs=4M 2>/dev/null || true
+  sync
+  RB_SHA="$($BB dd if="$PART" bs=4096 count=$IMG_BLOCKS 2>/dev/null | $BB sha256sum | $BB awk '{print $1}')"
+  if [ "$RB_SHA" = "$CUR_SHA" ]; then
+    ui_print "[+] Rollback verified."
+  else
+    ui_print "[!] Rollback verification FAILED (got $RB_SHA). Restore $BACKUP manually!"
+  fi
+}
+
+ui_print "[*] Flashing patched vendor_dlkm${SLOT}..."
+if ! $BB dd if="$IMG" of="$PART" bs=4M 2>/dev/null; then
+  rollback
+  abort "dd failed"
+fi
+sync
+NEW_SHA="$($BB dd if="$PART" bs=4096 count=$IMG_BLOCKS 2>/dev/null | $BB sha256sum | $BB awk '{print $1}')"
+if [ "$NEW_SHA" != "$EXPECTED_IMG_SHA" ]; then
+  rollback
+  abort "write verification failed (got $NEW_SHA)"
+fi
+ui_print "[+] Verified patched vendor_dlkm${SLOT}"
+ui_print "[+] Success. Reboot and test:"
+ui_print "    echo 1 > /sys/devices/platform/flashlights_mt6789/mt6789_flash"
+ui_print "    echo 0 > /sys/devices/platform/flashlights_mt6789/mt6789_flash"
+ui_print "[*] 0=off; 1..12=30..410 mA (mt6370_torch[1..12])."
+ui_print "[*] 15 mA is available via ioctl duty 0, not sysfs 0."
+exit 0

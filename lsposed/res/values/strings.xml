@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Tanzanite Torch Hook</string>
+    <string name="xposed_description">Bridges HyperOS SystemUI / miui.systemui.plugin flashlight slider to /sys/devices/platform/flashlights_mt6789/mt6789_flash (levels 0..12).</string>
+</resources>
